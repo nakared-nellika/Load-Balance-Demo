@@ -1,0 +1,131 @@
+services:
+  pubsub:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators
+    platform: linux/amd64
+    command: ["gcloud","beta","emulators","pubsub","start","--host-port=0.0.0.0:8085"]
+    environment:
+      - CLOUDSDK_CORE_DISABLE_PROMPTS=1
+    ports:
+      - "8085:8085"
+    healthcheck:
+      test: ["CMD-SHELL", "bash -lc 'exec 3<>/dev/tcp/localhost/8085'"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    platform: linux/amd64
+    ports:
+      - "6379:6379"
+
+  api1:
+    build: ./api
+    platform: linux/amd64
+    environment:
+      - PROJECT_ID=demo-project
+      - PUBSUB_TOPIC=scrape-jobs
+      - GOOGLE_CLOUD_PROJECT=demo-project
+      - PUBSUB_EMULATOR_HOST=pubsub:8085
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - RESULTS_DIR=/results
+    depends_on: [pubsub, redis]
+
+  api2:
+    build: ./api
+    platform: linux/amd64
+    environment:
+      - PROJECT_ID=demo-project
+      - PUBSUB_TOPIC=scrape-jobs
+      - GOOGLE_CLOUD_PROJECT=demo-project
+      - PUBSUB_EMULATOR_HOST=pubsub:8085
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - RESULTS_DIR=/results
+    depends_on: [pubsub, redis]
+
+  # HTTP + HTTPS ไว้ใน service เดียว
+  lb:
+    image: nginx:1.27
+    platform: linux/amd64
+    depends_on: [api1, api2]
+    volumes:
+      - ./nginx/nginx-http.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro   # ใช้ certs ของ HTTPS
+    ports:
+      - "8080:80"   # HTTP
+      - "8443:443"  # HTTPS
+
+  nginx-exporter:
+    image: nginx/nginx-prometheus-exporter:1.3.0
+    platform: linux/amd64
+    command: ["-nginx.scrape-uri=http://lb:80/nginx_status"]
+    depends_on: [lb]
+    ports:
+      - "9113:9113"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    platform: linux/amd64
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on: [nginx-exporter]
+
+  grafana:
+    image: grafana/grafana:11.1.3
+    platform: linux/amd64
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on: [prometheus]
+
+  bridge:
+    build: ./bridge
+    platform: linux/amd64
+    environment:
+      - PROJECT_ID=demo-project
+      - PUBSUB_TOPIC=scrape-jobs
+      - PUBSUB_SUBSCRIPTION=scrape-jobs-sub
+      - GOOGLE_CLOUD_PROJECT=demo-project
+      - PUBSUB_EMULATOR_HOST=pubsub:8085
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+    depends_on: [pubsub, redis]
+
+  worker:
+    build: ./worker
+    platform: linux/amd64
+    working_dir: /app
+    environment:
+      - PYTHONPATH=/app
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - SCRAPE_CONCURRENCY_PER_DOMAIN=2
+      - SCRAPE_RATE_PER_DOMAIN=1
+    command: >
+      celery -A tasks:celery worker
+      --loglevel=info
+      -E
+    volumes:
+      - ./results:/results
+    ports:
+      - "9100:9100"
+    depends_on:
+      - redis
+
+  celery-exporter:
+    image: ghcr.io/danihodovic/celery-exporter:latest
+    platform: linux/amd64
+    command: ["--broker-url=redis://redis:6379/0", "--port=9808"]
+    depends_on:
+      - redis
+      - worker
+    ports:
+      - "9808:9808"
